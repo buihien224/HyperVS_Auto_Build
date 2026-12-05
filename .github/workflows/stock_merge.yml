@@ -257,6 +257,115 @@ jobs:
           aria2c -x 16 -s 16 -j 1 -o bin/rclone1 https://github.com/buihien224/toolbox_notification/releases/download/rclone/rclone1
           chmod +x bin/rclone1
           openssl x509 -in bin/ota_keys/ota.x509.pem -noout -pubkey >/dev/null
+          user_site="$(python3 -c 'import os, site; d = site.getusersitepackages(); os.makedirs(d, exist_ok=True); print(d)')"
+          cat <<'PY' > "$user_site/usercustomize.py"
+          import os
+          import sys
+          import time
+          from urllib.parse import urlparse
+
+          _OTA_HOST_SUFFIXES = (
+              ".allawnos.com",
+              ".allawntech.com",
+              ".coloros.com",
+              ".heytapmobi.com",
+              ".oppomobile.com",
+          )
+          _MIN_CONNECT_TIMEOUT = float(os.getenv("VS_OTA_CONNECT_TIMEOUT", "10"))
+          _MIN_READ_TIMEOUT = float(os.getenv("VS_OTA_READ_TIMEOUT", "20"))
+          _MAX_ATTEMPTS = max(1, int(os.getenv("VS_OTA_RESOLVE_RETRIES", "4")))
+          _RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+          def _is_ota_downloadcheck(url: str) -> bool:
+              try:
+                  parsed = urlparse(str(url or "").strip())
+              except Exception:
+                  return False
+              host = (parsed.hostname or "").lower()
+              return (
+                  parsed.scheme in {"http", "https"}
+                  and "downloadcheck" in (parsed.path or "").lower()
+                  and any(host.endswith(suffix) for suffix in _OTA_HOST_SUFFIXES)
+              )
+
+
+          def _raise_timeout(raw):
+              if raw is None:
+                  return (_MIN_CONNECT_TIMEOUT, _MIN_READ_TIMEOUT)
+              if isinstance(raw, (int, float)):
+                  v = float(raw)
+                  return (max(v, _MIN_CONNECT_TIMEOUT), max(v, _MIN_READ_TIMEOUT))
+              if isinstance(raw, tuple) and len(raw) == 2:
+                  c, r = raw
+                  c_val = _MIN_CONNECT_TIMEOUT if c is None else max(float(c), _MIN_CONNECT_TIMEOUT)
+                  r_val = _MIN_READ_TIMEOUT if r is None else max(float(r), _MIN_READ_TIMEOUT)
+                  return (c_val, r_val)
+              return raw
+
+
+          def _install_ota_resolve_retry() -> None:
+              try:
+                  import requests
+              except Exception:
+                  return
+              orig_send = requests.sessions.Session.send
+              if getattr(orig_send, "_vs_ota_retry_patched", False):
+                  return
+
+              def _patched_send(self, request, **kwargs):
+                  url = getattr(request, "url", "")
+                  method = str(getattr(request, "method", "") or "").upper()
+                  if not _is_ota_downloadcheck(url):
+                      return orig_send(self, request, **kwargs)
+
+                  call_kwargs = dict(kwargs)
+                  call_kwargs["timeout"] = _raise_timeout(call_kwargs.get("timeout"))
+                  can_retry = method in {"GET", "HEAD"} and getattr(request, "body", None) is None
+                  attempts = _MAX_ATTEMPTS if can_retry else 1
+
+                  last_exc = None
+                  for attempt in range(1, attempts + 1):
+                      try:
+                          resp = orig_send(self, request, **call_kwargs)
+                      except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                          last_exc = exc
+                          if attempt >= attempts:
+                              raise
+                          delay = 2 * attempt
+                          print(
+                              f"[ota-resolve-retry] attempt {attempt}/{attempts} failed ({exc}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+
+                      if resp.status_code in _RETRY_STATUSES and attempt < attempts:
+                          code = resp.status_code
+                          try:
+                              resp.close()
+                          except Exception:
+                              pass
+                          delay = 2 * attempt
+                          print(
+                              f"[ota-resolve-retry] attempt {attempt}/{attempts} got HTTP {code}; retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      return resp
+
+                  if last_exc is not None:
+                      raise last_exc
+                  return orig_send(self, request, **call_kwargs)
+
+              _patched_send._vs_ota_retry_patched = True
+              requests.sessions.Session.send = _patched_send
+
+
+          _install_ota_resolve_retry()
+          PY
+          python3 -c "import requests; assert getattr(requests.sessions.Session.send, '_vs_ota_retry_patched', False), 'OTA resolver retry shim not loaded'"
           echo "::endgroup::"
           free -h
           df -h / "$GITHUB_WORKSPACE"
