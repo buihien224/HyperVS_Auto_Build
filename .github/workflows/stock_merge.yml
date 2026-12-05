@@ -388,11 +388,14 @@ jobs:
               echo "| **Builder** | ${builder:-?} · ⏱ ${elapsed:-?} |"
             } >> "$sum"
             if [[ "$uploaded" == "true" && -x bin/rclone1 ]]; then
-              link="$(bin/rclone1 link "$remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
-              if [[ -z "$link" && -n "${mirror_remote:-}" ]]; then
+              link=""
+              if [[ "$remote" != r2:* ]]; then
+                link="$(bin/rclone1 link "$remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
+              fi
+              if [[ -z "$link" && -n "${mirror_remote:-}" && "$mirror_remote" != r2:* ]]; then
                 link="$(bin/rclone1 link "$mirror_remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
               fi
-              if [[ -n "$link" ]]; then
+              if [[ -n "$link" && "$link" == http* ]]; then
                 echo "BOT_OUTPUT::download_link=${link}"
                 { echo ""; echo "**⬇️ Download: $link**"; } >> "$sum"
               fi
