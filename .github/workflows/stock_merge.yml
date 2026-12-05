@@ -3,7 +3,7 @@ name: Stock Merge
 # donor partitions replace the base ones in one flat folder, and the result is
 # rebuilt and signed as a full OTA payload with VS Build Tool's own packer
 # (bin/ota_payload.py + bin/delta_generator + bin/ota_keys). Upload goes to
-# "$UPLOAD_REMOTE:$UPLOAD_DIR" (default gdrive3:custom_ota) via rclone;
+# Cloudflare R2 (r2:<VS_R2_BUCKET>/<UPLOAD_DIR>, default) or gdrive3 via rclone;
 # nothing in this workflow posts to Telegram.
 run-name: "🏭 StockMerge · ${{ inputs.trigger }} · ${{ inputs.PARTITIONS || format('auto({0})', inputs.donor_device || 'fff') }}"
 
@@ -78,16 +78,21 @@ on:
         required: true
         default: "Auto_Build"
       upload:
-        description: "Upload the package to rclone (gdrive3:custom_ota)"
+        description: "Upload the package to rclone (default: r2 → Cloudflare R2 custom_ota)"
         required: true
         default: true
         type: boolean
       upload_remote:
-        description: "rclone remote for the upload"
+        description: "Upload destination: r2 (Cloudflare R2, default), gdrive3, or both"
         required: false
-        default: "gdrive3"
+        default: "r2"
+        type: choice
+        options:
+          - r2
+          - gdrive3
+          - both
       upload_dir:
-        description: "Folder on the remote"
+        description: "Folder on the remote (for r2, VS_R2_BUCKET is prepended automatically)"
         required: false
         default: "custom_ota"
 
@@ -131,8 +136,17 @@ jobs:
       DONOR_REGION: ${{ github.event.inputs.donor_region || 'cn' }}
       BUILDER_NAME: ${{ github.event.inputs.trigger }}
       UPLOAD_ENABLED: ${{ github.event.inputs.upload }}
-      UPLOAD_REMOTE: ${{ github.event.inputs.upload_remote || 'gdrive3' }}
+      UPLOAD_REMOTE: ${{ github.event.inputs.upload_remote || 'r2' }}
       UPLOAD_DIR: ${{ github.event.inputs.upload_dir || 'custom_ota' }}
+      # Cloudflare R2 remote configured via rclone env vars (same secrets as build.yml).
+      VS_R2_BUCKET: ${{ secrets.VS_R2_BUCKET }}
+      RCLONE_CONFIG_R2_TYPE: s3
+      RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+      RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+      RCLONE_CONFIG_R2_NO_HEAD: "true"
 
     steps:
       - name: 🧾 Parameters
@@ -149,6 +163,13 @@ jobs:
           show "branch"    "$TOOL_BRANCH"
           show "builder"   "$BUILDER_NAME"
           show "upload"    "$UPLOAD_ENABLED → $UPLOAD_REMOTE:$UPLOAD_DIR"
+          if [[ "${UPLOAD_REMOTE,,}" == "r2" || "${UPLOAD_REMOTE,,}" == "both" ]]; then
+            if [[ -n "$VS_R2_BUCKET" && -n "$RCLONE_CONFIG_R2_ACCESS_KEY_ID" && -n "$RCLONE_CONFIG_R2_SECRET_ACCESS_KEY" && -n "$RCLONE_CONFIG_R2_ENDPOINT" ]]; then
+              show "r2" "on (bucket $VS_R2_BUCKET)"
+            else
+              echo "::warning title=R2 upload off::Secrets VS_R2_BUCKET / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ENDPOINT are not set: the package will not reach R2"
+            fi
+          fi
           show "actor/run" "${{ github.actor }} · ${{ github.run_id }}"
           echo "──────────────────────────────────────────────"
           {
@@ -171,7 +192,7 @@ jobs:
           echo "::group::Clean runner"
           docker rmi $(docker images -q) || true
           sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
-            /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift || true
+            /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/share/swift || true
           sudo apt -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell openjdk* mysql* php* || true
           sudo apt -y autoremove --purge || true
           echo "::endgroup::"
@@ -248,6 +269,33 @@ jobs:
           echo "VS_BUILD_CPUS=$VS_BUILD_CPUS of $cpus"
           df -h / "$GITHUB_WORKSPACE"
 
+          effective_remote="$UPLOAD_REMOTE"
+          clean_dir="${UPLOAD_DIR#/}"
+          clean_dir="${clean_dir%/}"
+          effective_dir="$clean_dir"
+          mirror_gdrive="false"
+
+          if [[ "$UPLOAD_ENABLED" == "true" ]]; then
+            if [[ "${effective_remote,,}" == "both" ]]; then
+              mirror_gdrive="true"
+              effective_remote="r2"
+            fi
+            if [[ "${effective_remote,,}" == "r2" ]]; then
+              if [[ -z "$VS_R2_BUCKET" || -z "$RCLONE_CONFIG_R2_ACCESS_KEY_ID" || -z "$RCLONE_CONFIG_R2_SECRET_ACCESS_KEY" || -z "$RCLONE_CONFIG_R2_ENDPOINT" ]]; then
+                echo "::error title=R2 upload misconfigured::Missing R2 secrets (VS_R2_BUCKET / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ENDPOINT)."
+                exit 1
+              fi
+              effective_remote="r2"
+              if [[ -z "$clean_dir" ]]; then
+                effective_dir="$VS_R2_BUCKET"
+              elif [[ "$clean_dir" == "$VS_R2_BUCKET" || "$clean_dir" == "$VS_R2_BUCKET/"* ]]; then
+                effective_dir="$clean_dir"
+              else
+                effective_dir="${VS_R2_BUCKET}/${clean_dir}"
+              fi
+            fi
+          fi
+
           args=(--base "$ROM_URL" --donor "$DONOR_URL"
                 --builder "$BUILDER_NAME"
                 --base-region "$BASE_REGION" --donor-region "$DONOR_REGION")
@@ -261,7 +309,7 @@ jobs:
           [[ -z "$IDENTITY_URL" ]] || args+=(--identity "$IDENTITY_URL")
           [[ -z "$DEVICE_CODE" ]] || args+=(--device "$DEVICE_CODE")
           if [[ "$UPLOAD_ENABLED" == "true" ]]; then
-            args+=(--upload --upload-remote "$UPLOAD_REMOTE" --upload-dir "$UPLOAD_DIR")
+            args+=(--upload --upload-remote "$effective_remote" --upload-dir "$effective_dir")
           fi
           echo "bin/stock_merge.sh ${args[*]}"
 
@@ -279,6 +327,21 @@ jobs:
 
           bin/stock_merge.sh "${args[@]}"
 
+          if [[ "$UPLOAD_ENABLED" == "true" && "$mirror_gdrive" == "true" && -f "$VS_SUMMARY_FILE" ]]; then
+            # shellcheck disable=SC1090
+            source "$VS_SUMMARY_FILE"
+            if [[ "${uploaded:-}" == "true" && -n "${package:-}" ]]; then
+              gdrive_dir="${clean_dir:-custom_ota}"
+              echo "[stock_merge] Mirroring ${package} to gdrive3:${gdrive_dir}"
+              if [[ -f "$package" ]]; then
+                bin/rclone1 copy "$package" "gdrive3:${gdrive_dir}" --config bin/rclone.conf --progress --stats-one-line --stats 15s
+              else
+                bin/rclone1 copy "${remote}/${package}" "gdrive3:${gdrive_dir}" --config bin/rclone.conf --progress --stats-one-line --stats 15s
+              fi
+              printf 'mirror_remote=%q\n' "gdrive3:${gdrive_dir}" >> "$VS_SUMMARY_FILE"
+            fi
+          fi
+
       - name: 📊 Summary
         if: ${{ always() }}
         run: |
@@ -286,6 +349,15 @@ jobs:
           if [[ -f build_summary.env ]]; then
             # shellcheck disable=SC1091
             source build_summary.env
+            echo "BOT_OUTPUT::package=${package}"
+            echo "BOT_OUTPUT::size=${size}"
+            echo "BOT_OUTPUT::remote=${remote}"
+            echo "BOT_OUTPUT::uploaded=${uploaded}"
+            upload_summary="${uploaded} → \`${remote}/${package}\`"
+            if [[ -n "${mirror_remote:-}" ]]; then
+              echo "BOT_OUTPUT::mirror_remote=${mirror_remote}"
+              upload_summary="${upload_summary} + \`${mirror_remote}/${package}\`"
+            fi
             {
               echo "## 📦 Build result"
               echo ""
@@ -296,12 +368,16 @@ jobs:
               echo "| **Design meta** | **${design}** · \`${my_manifest}\` |"
               echo "| **Partitions packed** | ${partitions} |"
               echo "| **Size** | ${size} |"
-              echo "| **Upload** | ${uploaded} → \`${remote}/${package}\` |"
+              echo "| **Upload** | ${upload_summary} |"
               echo "| **Builder** | ${builder:-?} · ⏱ ${elapsed:-?} |"
             } >> "$sum"
             if [[ "$uploaded" == "true" && -x bin/rclone1 ]]; then
               link="$(bin/rclone1 link "$remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
+              if [[ -z "$link" && -n "${mirror_remote:-}" ]]; then
+                link="$(bin/rclone1 link "$mirror_remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
+              fi
               if [[ -n "$link" ]]; then
+                echo "BOT_OUTPUT::download_link=${link}"
                 { echo ""; echo "**⬇️ Download: $link**"; } >> "$sum"
               fi
             fi
