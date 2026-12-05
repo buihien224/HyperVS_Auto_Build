@@ -61,6 +61,10 @@ on:
         description: "Device code override for the package name (empty: taken from the base ROM)"
         required: false
         default: ""
+      version:
+        description: "ROM version override for the package name (e.g. 17.0.0.105; empty: read from base ROM)"
+        required: false
+        default: ""
       base_region:
         description: "ColorOS region for the base ROM codename"
         required: false
@@ -132,6 +136,7 @@ jobs:
       IDENTITY_URL: ${{ github.event.inputs.identity_url }}
       TOOL_BRANCH: ${{ github.event.inputs.branch }}
       DEVICE_CODE: ${{ github.event.inputs.device }}
+      ROM_VERSION: ${{ github.event.inputs.version }}
       BASE_REGION: ${{ github.event.inputs.base_region || 'cn' }}
       DONOR_REGION: ${{ github.event.inputs.donor_region || 'cn' }}
       BUILDER_NAME: ${{ github.event.inputs.trigger }}
@@ -158,6 +163,7 @@ jobs:
           show "donor"     "$(trunc "$DONOR_URL" 90)"
           show "partitions" "${PARTITIONS:-auto (FFF config)}"
           show "donor_dev" "${DONOR_DEVICE:-—} · file_types=${FILE_TYPES:-auto}"
+          show "naming"    "device=${DEVICE_CODE:-(auto)} · version=${ROM_VERSION:-(auto)} · base_region=${BASE_REGION}"
           show "meta"      "${META_DEVICE:+meta_device=$META_DEVICE}${META_URL:+ $(trunc "$META_URL" 60)}${META_URL:-(auto from base)}"
           show "identity"  "as_device=${AS_DEVICE:-(auto)} · as_project=${AS_PROJECT:-(auto)} · identity=${IDENTITY_URL:+set}${IDENTITY_URL:-none}"
           show "branch"    "$TOOL_BRANCH"
@@ -180,6 +186,7 @@ jobs:
             echo "| Base ROM | \`$(trunc "$ROM_URL" 80)\` |"
             echo "| Donor ROM | \`$(trunc "$DONOR_URL" 80)\` |"
             echo "| Partitions | ${PARTITIONS:-auto from FFF config} |"
+            echo "| Naming | device \`${DEVICE_CODE:-(auto)}\` · version \`${ROM_VERSION:-(auto)}\` · region \`${BASE_REGION}\` |"
             echo "| Meta | ${META_DEVICE:+**meta_device $META_DEVICE**}${META_URL:+ \`$(trunc "$META_URL" 60)\`}${META_DEVICE:-auto from base payload} |"
             echo "| Identity | as_device \`${AS_DEVICE:-(auto)}\` · as_project \`${AS_PROJECT:-(auto)}\` |"
             echo "| Upload | $UPLOAD_ENABLED → **$UPLOAD_REMOTE:$UPLOAD_DIR** |"
@@ -192,7 +199,7 @@ jobs:
           echo "::group::Clean runner"
           docker rmi $(docker images -q) || true
           sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
-            /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/share/swift || true
+            /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift || true
           sudo apt -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell openjdk* mysql* php* || true
           sudo apt -y autoremove --purge || true
           echo "::endgroup::"
@@ -201,7 +208,7 @@ jobs:
         run: |
           echo "::group::Install system packages"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git lz4 wget zip unzip android-sdk-libsparse-utils brotli aria2 python3-pip p7zip-full
+          sudo apt-get install -y --no-install-recommends git lz4 wget zip unzip android-sdk-libsparse-utils brotli aria2 python3-pip p7zip-full erofs-utils
           python3 -m pip install --user --no-cache-dir requests cryptography
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           sudo timedatectl set-timezone Asia/Ho_Chi_Minh || sudo ln -sf /usr/share/zoneinfo/Asia/Ho_Chi_Minh /etc/localtime
@@ -308,6 +315,7 @@ jobs:
           [[ -z "$AS_PROJECT" ]] || args+=(--as-project "$AS_PROJECT")
           [[ -z "$IDENTITY_URL" ]] || args+=(--identity "$IDENTITY_URL")
           [[ -z "$DEVICE_CODE" ]] || args+=(--device "$DEVICE_CODE")
+          [[ -z "$ROM_VERSION" ]] || args+=(--version "$ROM_VERSION")
           if [[ "$UPLOAD_ENABLED" == "true" ]]; then
             args+=(--upload --upload-remote "$effective_remote" --upload-dir "$effective_dir")
           fi
@@ -333,8 +341,16 @@ jobs:
             if [[ "${uploaded:-}" == "true" && -n "${package:-}" ]]; then
               gdrive_dir="${clean_dir:-custom_ota}"
               echo "[stock_merge] Mirroring ${package} to gdrive3:${gdrive_dir}"
-              if [[ -f "$package" ]]; then
-                bin/rclone1 copy "$package" "gdrive3:${gdrive_dir}" --config bin/rclone.conf --progress --stats-one-line --stats 15s
+              local_pkg=""
+              if [[ -n "${package_path:-}" && -f "$package_path" ]]; then
+                local_pkg="$package_path"
+              elif [[ -f "ota_out/$package" ]]; then
+                local_pkg="ota_out/$package"
+              elif [[ -f "$package" ]]; then
+                local_pkg="$package"
+              fi
+              if [[ -n "$local_pkg" ]]; then
+                bin/rclone1 copy "$local_pkg" "gdrive3:${gdrive_dir}" --config bin/rclone.conf --progress --stats-one-line --stats 15s
               else
                 bin/rclone1 copy "${remote}/${package}" "gdrive3:${gdrive_dir}" --config bin/rclone.conf --progress --stats-one-line --stats 15s
               fi
