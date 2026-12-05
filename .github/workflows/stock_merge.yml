@@ -152,6 +152,13 @@ jobs:
       RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
       RCLONE_CONFIG_R2_NO_HEAD: "true"
+      # Reduce Google Drive HTTP 429 burst failures on large parallel uploads.
+      RCLONE_DRIVE_CHUNK_SIZE: "128M"
+      RCLONE_DRIVE_PACER_MIN_SLEEP: "200ms"
+      RCLONE_DRIVE_PACER_BURST: "10"
+      RCLONE_RETRIES: "10"
+      RCLONE_RETRIES_SLEEP: "30s"
+      RCLONE_LOW_LEVEL_RETRIES: "20"
 
     steps:
       - name: 🧾 Parameters
@@ -442,7 +449,46 @@ jobs:
           }
           trap cleanup_ci_workspace EXIT
 
-          bin/stock_merge.sh "${args[@]}"
+          if ! bin/stock_merge.sh "${args[@]}"; then
+            if [[ "$UPLOAD_ENABLED" == "true" && ! -f "$VS_SUMMARY_FILE" && -d ota_out ]]; then
+              fallback_pkg="$(find ota_out -maxdepth 1 -type f -name '*.zip' -print -quit)"
+              if [[ -n "$fallback_pkg" && -x bin/rclone1 ]]; then
+                pkg_name="$(basename "$fallback_pkg")"
+                pkg_size="$(du -h "$fallback_pkg" | awk '{print $1}')"
+                dest_remote="${effective_remote}:${effective_dir}"
+                echo "[stock_merge] Retrying upload of built package ${pkg_name} (${pkg_size}) -> ${dest_remote}"
+                uploaded_ok="false"
+                for try_n in 1 2 3 4 5; do
+                  sleep $(( 30 * try_n ))
+                  if bin/rclone1 copy "$fallback_pkg" "$dest_remote" --config bin/rclone.conf --drive-chunk-size 128M --drive-pacer-min-sleep 200ms --drive-pacer-burst 10 --retries 6 --retries-sleep 30s --low-level-retries 20 --progress --stats-one-line --stats 15s; then
+                    uploaded_ok="true"
+                    break
+                  fi
+                  echo "[stock_merge] Fallback upload attempt ${try_n}/5 failed" >&2
+                done
+                if [[ "$uploaded_ok" == "true" ]]; then
+                  {
+                    printf 'package=%q\n' "$pkg_name"
+                    printf 'package_path=%q\n' "$fallback_pkg"
+                    printf 'size=%q\n' "$pkg_size"
+                    printf 'remote=%q\n' "$dest_remote"
+                    printf 'uploaded=%q\n' "true"
+                    printf 'pre_device=%q\n' "${DEVICE_CODE:-unknown}"
+                    printf 'design=%q\n' "${DEVICE_CODE:-unknown}"
+                    printf 'my_manifest=%q\n' "${ROM_VERSION:-unknown}"
+                    printf 'partitions=%q\n' "${PARTITIONS:-auto}"
+                    printf 'builder=%q\n' "${BUILDER_NAME:-unknown}"
+                  } > "$VS_SUMMARY_FILE"
+                else
+                  exit 1
+                fi
+              else
+                exit 1
+              fi
+            else
+              exit 1
+            fi
+          fi
 
           if [[ "$UPLOAD_ENABLED" == "true" && "$mirror_gdrive" == "true" && -f "$VS_SUMMARY_FILE" ]]; then
             # shellcheck disable=SC1090
