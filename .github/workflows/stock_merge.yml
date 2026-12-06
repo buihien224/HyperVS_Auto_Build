@@ -3,9 +3,9 @@ name: Stock Merge
 # donor partitions replace the base ones in one flat folder, and the result is
 # rebuilt and signed as a full OTA payload with VS Build Tool's own packer
 # (bin/ota_payload.py + bin/delta_generator + bin/ota_keys). Upload goes to
-# Cloudflare R2 (r2:<VS_R2_BUCKET>/<UPLOAD_DIR>, default) or gdrive3 via rclone;
-# nothing in this workflow posts to Telegram.
-run-name: "🏭 StockMerge · ${{ inputs.trigger }} · ${{ inputs.PARTITIONS || format('auto({0})', inputs.donor_device || 'fff') }}"
+# gdrive3:<UPLOAD_DIR> (default) or Cloudflare R2 via rclone; nothing in this
+# workflow posts to Telegram or creates public share links.
+run-name: "StockMerge | ${{ inputs.trigger }} | ${{ inputs.PARTITIONS || format('auto({0})', inputs.donor_device || 'fff') }}"
 
 on:
   workflow_dispatch:
@@ -50,6 +50,10 @@ on:
         description: "JSON file or URL whose keys patch the package metadata (pre-device, my_manifest, oplus_separate_soft, ...) on top of the chosen meta"
         required: false
         default: ""
+      clean_preload_url:
+        description: "Clean Preload manifest.json URL from server (empty: auto-inject bundled OPlus empty stubs on CN->Global builds)"
+        required: false
+        default: ""
       branch:
         description: "Tool branch"
         required: true
@@ -82,18 +86,18 @@ on:
         required: true
         default: "Auto_Build"
       upload:
-        description: "Upload the package to rclone (default: r2 → Cloudflare R2 custom_ota)"
+        description: "Upload the package to rclone (default: gdrive3:custom_ota)"
         required: true
         default: true
         type: boolean
       upload_remote:
-        description: "Upload destination: r2 (Cloudflare R2, default), gdrive3, or both"
+        description: "Upload destination: gdrive3 (default), r2 (Cloudflare R2), or both"
         required: false
-        default: "r2"
+        default: "gdrive3"
         type: choice
         options:
-          - r2
           - gdrive3
+          - r2
           - both
       upload_dir:
         description: "Folder on the remote (for r2, VS_R2_BUCKET is prepended automatically)"
@@ -134,6 +138,7 @@ jobs:
       AS_DEVICE: ${{ github.event.inputs.as_device }}
       AS_PROJECT: ${{ github.event.inputs.as_project }}
       IDENTITY_URL: ${{ github.event.inputs.identity_url }}
+      CLEAN_PRELOAD_URL: ${{ github.event.inputs.clean_preload_url }}
       TOOL_BRANCH: ${{ github.event.inputs.branch }}
       DEVICE_CODE: ${{ github.event.inputs.device }}
       ROM_VERSION: ${{ github.event.inputs.version }}
@@ -141,7 +146,7 @@ jobs:
       DONOR_REGION: ${{ github.event.inputs.donor_region || 'cn' }}
       BUILDER_NAME: ${{ github.event.inputs.trigger }}
       UPLOAD_ENABLED: ${{ github.event.inputs.upload }}
-      UPLOAD_REMOTE: ${{ github.event.inputs.upload_remote || 'r2' }}
+      UPLOAD_REMOTE: ${{ github.event.inputs.upload_remote || 'gdrive3' }}
       UPLOAD_DIR: ${{ github.event.inputs.upload_dir || 'custom_ota' }}
       # Cloudflare R2 remote configured via rclone env vars (same secrets as build.yml).
       VS_R2_BUCKET: ${{ secrets.VS_R2_BUCKET }}
@@ -161,21 +166,38 @@ jobs:
       RCLONE_LOW_LEVEL_RETRIES: "20"
 
     steps:
-      - name: 🧾 Parameters
+      - name: Parameters
         run: |
-          trunc() { local s=$1 n=$2; if (( ${#s} > n )); then printf '%s … (%d chars)' "${s:0:n}" "${#s}"; else printf '%s' "$s"; fi; }
-          show() { printf '%-13s %s\n' "$1" "$2"; }
-          echo "──────────────────────────────────────────────"
-          show "base"      "$(trunc "$ROM_URL" 90)"
-          show "donor"     "$(trunc "$DONOR_URL" 90)"
-          show "partitions" "${PARTITIONS:-auto (FFF config)}"
-          show "donor_dev" "${DONOR_DEVICE:-—} · file_types=${FILE_TYPES:-auto}"
-          show "naming"    "device=${DEVICE_CODE:-(auto)} · version=${ROM_VERSION:-(auto)} · base_region=${BASE_REGION}"
-          show "meta"      "${META_DEVICE:+meta_device=$META_DEVICE}${META_URL:+ $(trunc "$META_URL" 60)}${META_URL:-(auto from base)}"
-          show "identity"  "as_device=${AS_DEVICE:-(auto)} · as_project=${AS_PROJECT:-(auto)} · identity=${IDENTITY_URL:+set}${IDENTITY_URL:-none}"
-          show "branch"    "$TOOL_BRANCH"
-          show "builder"   "$BUILDER_NAME"
-          show "upload"    "$UPLOAD_ENABLED → $UPLOAD_REMOTE:$UPLOAD_DIR"
+          trunc() { local s=$1 n=$2; if (( ${#s} > n )); then printf '%s... (%d chars)' "${s:0:n}" "${#s}"; else printf '%s' "$s"; fi; }
+          show() { printf '%-14s : %s\n' "$1" "$2"; }
+          if [[ -n "$META_URL" ]]; then
+            meta_log="$(trunc "$META_URL" 60)"
+            meta_summary="\`${meta_log}\`"
+          elif [[ -n "$META_DEVICE" ]]; then
+            meta_log="meta_device=$META_DEVICE"
+            meta_summary="meta_device=\`${META_DEVICE}\`"
+          else
+            meta_log="auto from base"
+            meta_summary="auto from base payload"
+          fi
+          if [[ -n "$CLEAN_PRELOAD_URL" ]]; then
+            cp_log="$(trunc "$CLEAN_PRELOAD_URL" 60)"
+            cp_summary="\`${cp_log}\`"
+          else
+            cp_log="auto (bundled)"
+            cp_summary="auto (bundled)"
+          fi
+          show "base"          "$(trunc "$ROM_URL" 90)"
+          show "donor"         "$(trunc "$DONOR_URL" 90)"
+          show "partitions"    "${PARTITIONS:-auto (FFF config)}"
+          show "donor_dev"     "${DONOR_DEVICE:--} (file_types=${FILE_TYPES:-auto})"
+          show "naming"        "device=${DEVICE_CODE:-(auto)}, version=${ROM_VERSION:-(auto)}, base_region=${BASE_REGION}"
+          show "meta"          "$meta_log"
+          show "identity"      "as_device=${AS_DEVICE:-(auto)}, as_project=${AS_PROJECT:-(auto)}, identity=${IDENTITY_URL:+set}${IDENTITY_URL:-none}"
+          show "clean_preload" "$cp_log"
+          show "branch"        "$TOOL_BRANCH"
+          show "builder"       "$BUILDER_NAME"
+          show "upload"        "$UPLOAD_ENABLED -> $UPLOAD_REMOTE:$UPLOAD_DIR"
           if [[ "${UPLOAD_REMOTE,,}" == "r2" || "${UPLOAD_REMOTE,,}" == "both" ]]; then
             if [[ -n "$VS_R2_BUCKET" && -n "$RCLONE_CONFIG_R2_ACCESS_KEY_ID" && -n "$RCLONE_CONFIG_R2_SECRET_ACCESS_KEY" && -n "$RCLONE_CONFIG_R2_ENDPOINT" ]]; then
               show "r2" "on (bucket $VS_R2_BUCKET)"
@@ -183,24 +205,24 @@ jobs:
               echo "::warning title=R2 upload off::Secrets VS_R2_BUCKET / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ENDPOINT are not set: the package will not reach R2"
             fi
           fi
-          show "actor/run" "${{ github.actor }} · ${{ github.run_id }}"
-          echo "──────────────────────────────────────────────"
+          show "actor/run"     "${{ github.actor }} / ${{ github.run_id }}"
           {
-            echo "## 🧾 Stock merge inputs"
+            echo "## Stock Merge Inputs"
             echo ""
             echo "| Input | Value |"
             echo "|---|---|"
             echo "| Base ROM | \`$(trunc "$ROM_URL" 80)\` |"
             echo "| Donor ROM | \`$(trunc "$DONOR_URL" 80)\` |"
             echo "| Partitions | ${PARTITIONS:-auto from FFF config} |"
-            echo "| Naming | device \`${DEVICE_CODE:-(auto)}\` · version \`${ROM_VERSION:-(auto)}\` · region \`${BASE_REGION}\` |"
-            echo "| Meta | ${META_DEVICE:+**meta_device $META_DEVICE**}${META_URL:+ \`$(trunc "$META_URL" 60)\`}${META_DEVICE:-auto from base payload} |"
-            echo "| Identity | as_device \`${AS_DEVICE:-(auto)}\` · as_project \`${AS_PROJECT:-(auto)}\` |"
-            echo "| Upload | $UPLOAD_ENABLED → **$UPLOAD_REMOTE:$UPLOAD_DIR** |"
-            echo "| Branch / builder | \`$TOOL_BRANCH\` · $BUILDER_NAME |"
+            echo "| Naming | device=\`${DEVICE_CODE:-(auto)}\`, version=\`${ROM_VERSION:-(auto)}\`, region=\`${BASE_REGION}\` |"
+            echo "| Meta | ${meta_summary} |"
+            echo "| Identity | as_device=\`${AS_DEVICE:-(auto)}\`, as_project=\`${AS_PROJECT:-(auto)}\` |"
+            echo "| Clean Preload | ${cp_summary} |"
+            echo "| Upload | ${UPLOAD_ENABLED} -> \`${UPLOAD_REMOTE}:${UPLOAD_DIR}\` |"
+            echo "| Branch / Builder | \`${TOOL_BRANCH}\` / ${BUILDER_NAME} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 🧹 Clean runner
+      - name: Clean runner
         if: ${{ !env.ACT }}
         run: |
           echo "::group::Clean runner"
@@ -211,7 +233,7 @@ jobs:
           sudo apt -y autoremove --purge || true
           echo "::endgroup::"
 
-      - name: 📦 Install system packages
+      - name: Install system packages
         run: |
           echo "::group::Install system packages"
           sudo apt-get update
@@ -249,15 +271,15 @@ jobs:
         if: ${{ env.ACT }}
         uses: actions/checkout@v5
 
-      - name: ✅ Validate build scripts
+      - name: Validate build scripts
         run: |
           echo "::group::Syntax + compile checks"
           bash -n bin/stock_merge.sh
-          python3 -m py_compile bin/ota_payload.py bin/payload_extract.py bin/oppo_resolver.py
+          python3 -m py_compile bin/ota_payload.py bin/payload_extract.py bin/oppo_resolver.py bin/clean_preload_inject.py
           python3 -m py_compile fff/*.py
           echo "::endgroup::"
 
-      - name: 🛠 Setup
+      - name: Setup
         run: |
           echo "::group::Setup tools + keys"
           chmod +x bin/* || true
@@ -377,7 +399,7 @@ jobs:
           free -h
           df -h / "$GITHUB_WORKSPACE"
 
-      - name: 🔨 Run merge
+      - name: Run merge
         run: |
           set -euo pipefail
 
@@ -430,6 +452,7 @@ jobs:
           [[ -z "$AS_DEVICE" ]] || args+=(--as-device "$AS_DEVICE")
           [[ -z "$AS_PROJECT" ]] || args+=(--as-project "$AS_PROJECT")
           [[ -z "$IDENTITY_URL" ]] || args+=(--identity "$IDENTITY_URL")
+          [[ -z "${CLEAN_PRELOAD_URL:-}" ]] || args+=(--clean-preload "$CLEAN_PRELOAD_URL")
           [[ -z "$DEVICE_CODE" ]] || args+=(--device "$DEVICE_CODE")
           [[ -z "$ROM_VERSION" ]] || args+=(--version "$ROM_VERSION")
           if [[ "$UPLOAD_ENABLED" == "true" ]]; then
@@ -513,7 +536,7 @@ jobs:
             fi
           fi
 
-      - name: 📊 Summary
+      - name: Summary
         if: ${{ always() }}
         run: |
           sum="$GITHUB_STEP_SUMMARY"
@@ -524,42 +547,29 @@ jobs:
             echo "BOT_OUTPUT::size=${size}"
             echo "BOT_OUTPUT::remote=${remote}"
             echo "BOT_OUTPUT::uploaded=${uploaded}"
-            upload_summary="${uploaded} → \`${remote}/${package}\`"
+            upload_summary="${uploaded} -> \`${remote}/${package}\`"
             if [[ -n "${mirror_remote:-}" ]]; then
               echo "BOT_OUTPUT::mirror_remote=${mirror_remote}"
               upload_summary="${upload_summary} + \`${mirror_remote}/${package}\`"
             fi
             {
-              echo "## 📦 Build result"
+              echo "## Build Result"
               echo ""
-              echo "| | |"
+              echo "| Field | Value |"
               echo "|---|---|"
-              echo "| **Package** | \`${package}\` |"
-              echo "| **Device (pre-device = ROM_URL)** | **${pre_device}** |"
-              echo "| **Design meta** | **${design}** · \`${my_manifest}\` |"
-              echo "| **Partitions packed** | ${partitions} |"
-              echo "| **Size** | ${size} |"
-              echo "| **Upload** | ${upload_summary} |"
-              echo "| **Builder** | ${builder:-?} · ⏱ ${elapsed:-?} |"
+              echo "| Package | \`${package}\` |"
+              echo "| Device (pre-device) | \`${pre_device}\` |"
+              echo "| Design meta | \`${design}\` (\`${my_manifest}\`) |"
+              echo "| Partitions packed | ${partitions} |"
+              echo "| Size | ${size} |"
+              echo "| Upload | ${upload_summary} |"
+              echo "| Builder | ${builder:-?} (${elapsed:-?}) |"
             } >> "$sum"
-            if [[ "$uploaded" == "true" && -x bin/rclone1 ]]; then
-              link=""
-              if [[ "$remote" != r2:* ]]; then
-                link="$(bin/rclone1 link "$remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
-              fi
-              if [[ -z "$link" && -n "${mirror_remote:-}" && "$mirror_remote" != r2:* ]]; then
-                link="$(bin/rclone1 link "$mirror_remote/$package" --config bin/rclone.conf 2>/dev/null || true)"
-              fi
-              if [[ -n "$link" && "$link" == http* ]]; then
-                echo "BOT_OUTPUT::download_link=${link}"
-                { echo ""; echo "**⬇️ Download: $link**"; } >> "$sum"
-              fi
-            fi
           else
             {
-              echo "## ❌ Build failed"
+              echo "## Build Failed"
               echo ""
-              echo "Check the **🔨 Run merge** step log above — the script logs every phase ([stock_merge] lines, collapsed groups)."
+              echo "Check the **Run merge** step log above ([stock_merge] output and grouped sections)."
             } >> "$sum"
           fi
 
