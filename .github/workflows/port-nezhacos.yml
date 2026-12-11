@@ -65,14 +65,10 @@ env:
 jobs:
   # Asks the servers for the newest ROM of each side (no download) and decides
   # whether there is anything new to build.
-  Check:
+  # No environment here: AutoBuild has its own (different) AUTH_KEY that would
+  # shadow the repository secret the dashboard key matches, as in build.yml.
+  Auth:
     runs-on: ubuntu-latest
-    environment: AutoBuild
-    outputs:
-      build: ${{ steps.decide.outputs.build }}
-      key: ${{ steps.ids.outputs.key }}
-      base_id: ${{ steps.ids.outputs.base_id }}
-      port_id: ${{ steps.ids.outputs.port_id }}
     steps:
       - name: Authentication
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -82,6 +78,16 @@ jobs:
         run: |
           [[ -n "$AUTH_KEY" && "$GIVEN_KEY" == "$AUTH_KEY" ]] || { echo "::error::wrong Active Key"; exit 1; }
 
+  Check:
+    needs: Auth
+    runs-on: ubuntu-latest
+    environment: AutoBuild
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      key: ${{ steps.ids.outputs.key }}
+      base_id: ${{ steps.ids.outputs.base_id }}
+      port_id: ${{ steps.ids.outputs.port_id }}
+    steps:
       - name: Checkout
         uses: actions/checkout@v5
         with:
