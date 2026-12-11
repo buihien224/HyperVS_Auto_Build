@@ -72,11 +72,12 @@ jobs:
     steps:
       - name: Authentication
         if: ${{ github.event_name == 'workflow_dispatch' }}
+        # Same comparison as build.yml (expression ==, case-insensitive), so the
+        # dashboard key works here too.
         env:
-          GIVEN_KEY: ${{ inputs.key }}
-          AUTH_KEY: ${{ secrets.AUTH_KEY }}
+          ACTIVE: ${{ inputs.key != '' && inputs.key == secrets.AUTH_KEY }}
         run: |
-          [[ -n "$AUTH_KEY" && "$GIVEN_KEY" == "$AUTH_KEY" ]] || { echo "::error::wrong Active Key"; exit 1; }
+          [[ "$ACTIVE" == "true" ]] || { echo "::error::wrong Active Key"; exit 1; }
 
   Check:
     needs: Auth
