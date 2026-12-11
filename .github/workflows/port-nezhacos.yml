@@ -270,7 +270,7 @@ jobs:
             local name="$1" newest
             shift
             ./bhlnk download-only "$@"
-            newest="$(ls -t -- *.zip *.tgz 2>/dev/null | head -n 1)"
+            newest="$(find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tgz' \) -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
             [[ -n "$newest" ]] || { echo "::error::$name archive not found"; exit 1; }
             mv -- "$newest" "_dl/$name.zip"
             ls -l "_dl/$name.zip"
