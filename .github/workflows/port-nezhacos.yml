@@ -284,6 +284,8 @@ jobs:
           set -euo pipefail
           export _JAVA_OPTIONS="-Djava.io.tmpdir=$TMPDIR"
           export VSBT="$GITHUB_WORKSPACE"
+          # bhlnk build packs system/system_ext/product/vendor again from img_temp: only odm is built here.
+          export NO_IMG=1
           ./_port/port.sh "$GITHUB_WORKSPACE/_dl/nezha.zip" "$GITHUB_WORKSPACE/_dl/pma110.zip" --backup
           ls -d backup/nezhacos_*
           # Only the backup is needed from here on.
