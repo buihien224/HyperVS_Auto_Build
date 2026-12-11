@@ -1,0 +1,318 @@
+name: VS Port nezhacos
+# Newest HyperOS nezha + newest ColorOS PMA110 -> VS_Port (port.sh --backup)
+# -> ./bhlnk build nezhacos (patch, pack, upload to R2 + announce).
+#
+# Runs every day; a run whose two source ROMs were already built is skipped
+# (the pair of archive names is remembered in the Actions cache). Run it by hand
+# with force=true to rebuild anyway.
+#
+# Lives in buihien224/HyperVS_Auto_Build (the copy in VS_Build_Tool is the source).
+# Secrets: VS_PORT_KEY (environment AutoBuild) = read deploy key of
+# buihien224/VS_Port, plus the ones build.yml already uses.
+run-name: "port | ${{ inputs.trigger || 'Auto_Port' }} | nezhacos"
+
+on:
+  schedule:
+    # 02:00 Asia/Ho_Chi_Minh
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      key:
+        description: "Active Key"
+        required: true
+        default: ""
+      force:
+        description: "Build even if both ROMs were already built"
+        type: boolean
+        default: false
+      base:
+        description: "nezha ROM (codename or URL)"
+        default: "nezha"
+      port:
+        description: "PMA110 ROM (codename or URL)"
+        default: "pma110"
+      region:
+        description: "ColorOS region of the PMA110 codename"
+        default: "cn"
+      branch:
+        description: "Tool branch"
+        type: choice
+        default: "PREVIEW"
+        options:
+          - PREVIEW
+          - STABLE
+      port_ref:
+        description: "VS_Port branch"
+        default: "main"
+      trigger:
+        description: "Builder name"
+        default: "Auto_Port"
+
+concurrency:
+  group: port-nezhacos
+  cancel-in-progress: false
+
+env:
+  TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+  VS_NOTIFICATION_SECRET: ${{ secrets.VS_NOTIFICATION_SECRET }}
+  VS_OTA_ZIP_SECRET_V3: ${{ secrets.VS_OTA_ZIP_SECRET_V3 }}
+  BASE_ROM: ${{ inputs.base || 'nezha' }}
+  PORT_ROM: ${{ inputs.port || 'pma110' }}
+  PORT_REGION: ${{ inputs.region || 'cn' }}
+  TOOL_BRANCH: ${{ inputs.branch || 'PREVIEW' }}
+  PORT_REF: ${{ inputs.port_ref || 'main' }}
+
+jobs:
+  # Asks the servers for the newest ROM of each side (no download) and decides
+  # whether there is anything new to build.
+  Check:
+    runs-on: ubuntu-latest
+    environment: AutoBuild
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      key: ${{ steps.ids.outputs.key }}
+      base_id: ${{ steps.ids.outputs.base_id }}
+      port_id: ${{ steps.ids.outputs.port_id }}
+    steps:
+      - name: Authentication
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GIVEN_KEY: ${{ inputs.key }}
+          AUTH_KEY: ${{ secrets.AUTH_KEY }}
+        run: |
+          [[ -n "$AUTH_KEY" && "$GIVEN_KEY" == "$AUTH_KEY" ]] || { echo "::error::wrong Active Key"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ssh-key: ${{ secrets.VS_BUILD_TOOL }}
+          repository: buihien224/VS_Build_Tool
+          ref: ${{ env.TOOL_BRANCH }}
+
+      - name: Resolve newest ROMs
+        id: ids
+        run: |
+          set -euo pipefail
+          chmod +x ./bhlnk bin/* || true
+          python3 -m pip install --user --no-cache-dir requests cryptography >/dev/null
+          base_id="$(./bhlnk resolve "$BASE_ROM" | sed -n 's/^ROM_SOURCE_ID=//p' | tail -n 1)"
+          port_id="$(./bhlnk resolve "$PORT_ROM" "$PORT_REGION" | sed -n 's/^ROM_SOURCE_ID=//p' | tail -n 1)"
+          [[ -n "$base_id" && -n "$port_id" ]] || { echo "::error::could not resolve both ROMs"; exit 1; }
+          echo "nezha : $base_id"
+          echo "PMA110: $port_id"
+          key="nezhacos-${TOOL_BRANCH}-$(printf '%s|%s' "$base_id" "$port_id" | sha256sum | cut -c1-16)"
+          {
+            echo "base_id=$base_id"
+            echo "port_id=$port_id"
+            echo "key=$key"
+          } >>"$GITHUB_OUTPUT"
+
+      # A full restore (not lookup-only) also keeps the marker from expiring
+      # while the same ROMs stay the newest.
+      - name: Already built?
+        id: seen
+        uses: actions/cache/restore@v4
+        with:
+          path: .port-built
+          key: ${{ steps.ids.outputs.key }}
+
+      - name: Decide
+        id: decide
+        run: |
+          if [[ "${{ steps.seen.outputs.cache-hit }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+            echo "Both ROMs were already built (${{ steps.ids.outputs.key }}): skipping"
+            echo "build=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "build=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  Build:
+    needs: Check
+    if: ${{ needs.Check.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    environment: AutoBuild
+    env:
+      BUILDER_NAME: ${{ inputs.trigger || 'Auto_Port' }}
+      BASE_ID: ${{ needs.Check.outputs.base_id }}
+      PORT_ID: ${{ needs.Check.outputs.port_id }}
+      NOTIFY_ACTION_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      NOTIFY_RUN_ID: ${{ github.run_id }}
+      RCLONE_CONFIG_PASS: miuivs.com
+      CI_LOW_DISK: "true"
+      TMPDIR: ${{ github.workspace }}/.tmp
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle
+      ANDROID_HOME: ${{ github.workspace }}/.android-sdk
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/.android-sdk
+      XDG_CACHE_HOME: ${{ github.workspace }}/.cache
+      PIP_NO_CACHE_DIR: "1"
+      PIP_BREAK_SYSTEM_PACKAGES: "1"
+      NO_COLOR: "1"
+      # Cloudflare R2: a port has no other copy, bhlnk build fails without it.
+      VS_R2_BUCKET: ${{ secrets.VS_R2_BUCKET }}
+      RCLONE_CONFIG_R2_TYPE: s3
+      RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+      RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+      RCLONE_CONFIG_R2_NO_HEAD: "true"
+
+    steps:
+      - name: Parameters
+        run: |
+          echo "nezha  : $BASE_ID"
+          echo "PMA110 : $PORT_ID"
+          echo "tool   : $TOOL_BRANCH, VS_Port: $PORT_REF, builder: $BUILDER_NAME"
+          [[ -n "$VS_R2_BUCKET" && -n "$RCLONE_CONFIG_R2_ACCESS_KEY_ID" ]] || {
+            echo "::error::R2 secrets missing: the port would have nowhere to go"; exit 1; }
+
+      - name: Clean runner
+        run: |
+          docker rmi $(docker images -q) || true
+          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+            /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift || true
+          sudo apt -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell openjdk* mysql* php* || true
+          sudo apt -y autoremove --purge || true
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git lz4 wget zip unzip android-sdk-libsparse-utils brotli aria2 python3-pip zipalign apksigner xmlstarlet aapt p7zip-full cpio
+          python3 -m pip install --user --no-cache-dir ConfigObj pyTelegramBotAPI pytz requests cryptography
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sudo timedatectl set-timezone Asia/Ho_Chi_Minh || sudo ln -sf /usr/share/zoneinfo/Asia/Ho_Chi_Minh /etc/localtime
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* || true
+          sudo journalctl --vacuum-size=50M || true
+
+      # The port holds both ROMs, their extracted images and the port output at
+      # once, then bhlnk builds from the backup: every GB counts.
+      - name: Maximize disk
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 20480
+          swap-size-mb: 8192
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+
+      - name: Keep TMPDIR across sudo
+        run: |
+          echo 'Defaults env_keep += "TMPDIR _JAVA_OPTIONS XDG_CACHE_HOME"' \
+            | sudo tee /etc/sudoers.d/keep-tmpdir >/dev/null
+          sudo chmod 440 /etc/sudoers.d/keep-tmpdir
+
+      - name: Checkout VS_Build_Tool
+        uses: actions/checkout@v5
+        with:
+          ssh-key: ${{ secrets.VS_BUILD_TOOL }}
+          repository: buihien224/VS_Build_Tool
+          ref: ${{ env.TOOL_BRANCH }}
+
+      # Inside the workspace (the only big volume). `bhlnk build` cleans the
+      # workspace first, which also removes this checkout once the port is done.
+      - name: Checkout VS_Port
+        uses: actions/checkout@v5
+        with:
+          ssh-key: ${{ secrets.VS_PORT_KEY }}
+          repository: buihien224/VS_Port
+          ref: ${{ env.PORT_REF }}
+          path: _port
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # VS_Port looks for the SDK (NDK clang, build-tools) under ~/Android/Sdk.
+      - name: Android SDK + NDK
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMPDIR" "$GRADLE_USER_HOME" "$ANDROID_SDK_ROOT" "$XDG_CACHE_HOME"
+          sdk_root="$ANDROID_SDK_ROOT"
+          tools_tmp="$(mktemp -d)"
+          curl --fail --location --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$tools_tmp/clt.zip"
+          unzip -q "$tools_tmp/clt.zip" -d "$tools_tmp/u"
+          mkdir -p "$sdk_root/cmdline-tools/latest"
+          mv "$tools_tmp/u/cmdline-tools"/* "$sdk_root/cmdline-tools/latest/"
+          rm -rf "$tools_tmp"
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
+          "$sdkmanager" --sdk_root="$sdk_root" platform-tools "platforms;android-34" "build-tools;34.0.0" \
+            "build-tools;36.1.0" "ndk;29.0.14206865" >/dev/null
+          printf 'sdk.dir=%s\n' "$sdk_root" > backend/local.properties
+          mkdir -p "$HOME/Android"
+          ln -sfn "$sdk_root" "$HOME/Android/Sdk"
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          chmod +x ./bhlnk bin/* || true
+          aria2c -x 16 -s 16 -j 1 -o bin/rclone1 https://github.com/buihien224/toolbox_notification/releases/download/rclone/rclone1
+          chmod +x bin/rclone1
+          free -h
+          df -h / "$GITHUB_WORKSPACE"
+
+      - name: Download ROMs
+        run: |
+          set -euo pipefail
+          mkdir -p _dl
+          fetch() { # <name> <rom> [region]
+            local name="$1" newest
+            shift
+            ./bhlnk download-only "$@"
+            newest="$(ls -t -- *.zip *.tgz 2>/dev/null | head -n 1)"
+            [[ -n "$newest" ]] || { echo "::error::$name archive not found"; exit 1; }
+            mv -- "$newest" "_dl/$name.zip"
+            ls -l "_dl/$name.zip"
+          }
+          fetch nezha "$BASE_ROM"
+          fetch pma110 "$PORT_ROM" "$PORT_REGION"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Port (VS_Port)
+        run: |
+          set -euo pipefail
+          export _JAVA_OPTIONS="-Djava.io.tmpdir=$TMPDIR"
+          export VSBT="$GITHUB_WORKSPACE"
+          ./_port/port.sh "$GITHUB_WORKSPACE/_dl/nezha.zip" "$GITHUB_WORKSPACE/_dl/pma110.zip" --backup
+          ls -d backup/nezhacos_*
+          # Only the backup is needed from here on.
+          rm -rf _dl _port/work _port/out
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Build + upload (bhlnk)
+        run: |
+          set -euo pipefail
+          export _JAVA_OPTIONS="-Djava.io.tmpdir=$TMPDIR"
+          export NOTIFY_GITLOG="port: $BASE_ID + $PORT_ID"
+          ./bhlnk build nezhacos "$BUILDER_NAME"
+
+      - name: Remember built ROMs
+        run: |
+          printf 'nezha=%s\npma110=%s\nrun=%s\n' "$BASE_ID" "$PORT_ID" "$NOTIFY_RUN_ID" > .port-built
+
+      - name: Save marker
+        uses: actions/cache/save@v4
+        with:
+          path: .port-built
+          key: ${{ needs.Check.outputs.key }}
+
+      - name: Diagnostics
+        if: ${{ failure() || cancelled() }}
+        run: |
+          free -h || true
+          df -h || true
+          sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20 || true
+          sudo du -xh --max-depth=2 "$GITHUB_WORKSPACE" 2>/dev/null | sort -rh | head -20 || true
+
+      - name: Push stop notification
+        if: ${{ failure() || cancelled() }}
+        run: |
+          if [[ "${{ job.status }}" == "cancelled" ]]; then
+            ./bhlnk notification "$NOTIFY_ACTION_LINK" -1 "port nezhacos" "$NOTIFY_RUN_ID" || true
+          else
+            ./bhlnk notification "$NOTIFY_ACTION_LINK" -2 "port nezhacos" "$NOTIFY_RUN_ID" || true
+          fi
